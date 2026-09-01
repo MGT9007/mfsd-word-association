@@ -320,14 +320,19 @@
   background: #1A1A1A !important;
 }
 
-#mfsd-wa-chatbot-container .stevegpt-chat-header {
+/* MYF-354 (2026-09-01): selector updated from .stevegpt-chat-header, which
+   stevegtp's MYF-354 redesign removed entirely (single-row header replaced
+   by a two-column body with a .stevegpt-gold-column sidebar) — this had
+   gone silently dead, matching nothing. border-bottom-color -> border-left-
+   color to match .stevegpt-gold-column's own border side in the new layout. */
+#mfsd-wa-chatbot-container .stevegpt-gold-column {
   background: linear-gradient(135deg, #B8923E 0%, #C9A84C 100%) !important;
   color: #111111 !important;
-  border-bottom-color: rgba(201, 168, 76, 0.3) !important;
+  border-left-color: rgba(201, 168, 76, 0.3) !important;
 }
 
-/* All text / icons in the header — dark on gold */
-#mfsd-wa-chatbot-container .stevegpt-chat-header * {
+/* All text / icons in the gold column — dark on gold */
+#mfsd-wa-chatbot-container .stevegpt-gold-column * {
   color: #111111 !important;
 }
 

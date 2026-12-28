@@ -1,5 +1,4 @@
 (function () {
-  console.log('MFSD_WA_CFG', window.MFSD_WA_CFG);
   const cfg = window.MFSD_WA_CFG || {};
   const root = document.getElementById("mfsd-word-assoc-root");
   if (!root) return;
@@ -60,6 +59,10 @@
 
   function formatSummaryForDisplay(text) {
     if (!text) return 'No summary generated';
+    // Review S2: Steve's text is escaped first, so only our own <strong>/<em>/<br> are ever markup.
+    const d = document.createElement('div');
+    d.appendChild(document.createTextNode(String(text)));
+    text = d.innerHTML;
     text = text.replace(/:\*+/g, ':**');
     text = text.replace(/\*+:/g, '**:');
     text = text.replace(/\*{4,}([^*]+)\*{4,}/g, '<strong>$1</strong>');
@@ -72,8 +75,6 @@
   }
 
   // ==================== PARENT VIEW HELPERS ====================
-
-  const parentSummaryCache = new Map();
 
   function appendChatbot(targetEl) {
     if (!cfg.hasChatbot) return;
@@ -98,111 +99,36 @@
     return bar;
   }
 
-  async function renderParentTab(associationId, container) {
-    container.innerHTML = '';
-    const section = el('div', 'wa-parent-summary-section');
-    section.appendChild(el('h3', 'wa-section-title wa-parent-label', 'Parent Summary'));
-    const text = el('div', 'wa-parent-summary-text');
-    text.innerHTML = '<span class="wa-inline-loading"><span class="wa-inline-spinner"></span>Loading…</span>';
-    section.appendChild(text);
-    container.appendChild(section);
-
-    if (parentSummaryCache.has(associationId)) {
-      text.innerHTML = formatSummaryForDisplay(parentSummaryCache.get(associationId));
-      return;
-    }
-    try {
-      const data = await apiCall(
-        `parent-summary?association_id=${associationId}&student_id=${cfg.studentId}`
-      );
-      parentSummaryCache.set(associationId, data.summary || '');
-      text.innerHTML = formatSummaryForDisplay(data.summary || '');
-    } catch {
-      text.textContent = 'Unable to load parent summary. Please try again later.';
-    }
+  function escHtml(str) {
+    const d = document.createElement('div');
+    d.appendChild(document.createTextNode(String(str == null ? '' : str)));
+    return d.innerHTML;
   }
 
-  function renderParentHistoryTab(history, container) {
-    if (history.length === 0) {
-      container.appendChild(el('p', 'wa-empty', 'No completed word associations yet.'));
-      return;
-    }
+  function childName() {
+    return cfg.childName || 'Your child';
+  }
 
-    // State tracker — one entry per word panel
-    const panels = history.map((item, i) => {
-      const panel = el('div', 'wa-word-panel');
-      panel.style.display = i === 0 ? 'block' : 'none';
-
-      // Date
-      panel.appendChild(el('div', 'wa-history-date', new Date(item.created_at).toLocaleDateString()));
-
-      // Associations
-      const assocs = el('div', 'wa-history-associations');
-      assocs.innerHTML = `
-        <div class="wa-history-assoc">1. ${item.association_1}</div>
-        <div class="wa-history-assoc">2. ${item.association_2}</div>
-        <div class="wa-history-assoc">3. ${item.association_3}</div>`;
-      panel.appendChild(assocs);
-
-      // Summary box — spinner shown until the tab is clicked
-      const summaryBox  = el('div', 'wa-parent-summary-box');
-      const summaryText = el('div', 'wa-parent-summary-text');
-      summaryText.innerHTML = '<span class="wa-inline-loading"><span class="wa-inline-spinner"></span>Loading…</span>';
-      summaryBox.appendChild(el('div', 'wa-parent-summary-label', 'Parent Summary:'));
-      summaryBox.appendChild(summaryText);
-      panel.appendChild(summaryBox);
-
-      return { panel, summaryText, loaded: false, loading: false };
-    });
-
-    // Load summary for one tab (only once per tab)
-    async function loadSummary(idx) {
-      const state = panels[idx];
-      if (state.loaded || state.loading) return;
-      state.loading = true;
-
-      const item    = history[idx];
-      const assocId = item.id || item.ID;
-
-      if (!assocId) {
-        state.summaryText.textContent = 'Summary not available for this entry.';
-        state.loaded = true;
-        return;
-      }
-
-      if (parentSummaryCache.has(assocId)) {
-        state.summaryText.innerHTML = formatSummaryForDisplay(parentSummaryCache.get(assocId));
-        state.loaded = true;
-        return;
-      }
-
+  // 4.0.0 (#16): Steve's whole-task parent summary, fetched the first time the Parent view tab opens.
+  function initParentTab() {
+    const target = document.getElementById('mfsd-wa-parent-root');
+    if (!target) return;
+    const tabs = target.closest('.mfsd-pt');
+    let loaded = false;
+    const load = async () => {
+      if (loaded) return;
+      loaded = true;
       try {
-        const data = await apiCall(
-          `parent-summary?association_id=${assocId}&student_id=${cfg.studentId}`
-        );
-        parentSummaryCache.set(assocId, data.summary || '');
-        state.summaryText.innerHTML = formatSummaryForDisplay(data.summary || '');
+        const data = await apiCall(`parent-summary?student_id=${encodeURIComponent(cfg.studentId)}`);
+        const t = document.getElementById('mfsd-wa-parent-root');
+        if (t && data && data.html) t.outerHTML = data.html;
       } catch (err) {
-        console.error('Parent summary API error:', err);
-        const code = err && err.status ? ` (HTTP ${err.status})` : '';
-        state.summaryText.textContent = `Summary unavailable${code}. Please try again later.`;
+        const t = document.getElementById('mfsd-wa-parent-root');
+        if (t) t.textContent = "Steve's parent summary isn't available right now. Please try again in a few minutes.";
       }
-      state.loaded = true;
-    }
-
-    // Tab bar — switch panel visibility and lazy-load on click
-    const wordTabBar = renderTabBar(history.map(item => item.word), 0, (idx) => {
-      panels.forEach((wp, i) => { wp.panel.style.display = i === idx ? 'block' : 'none'; });
-      loadSummary(idx);
-    });
-
-    const tabWrap = el('div', 'wa-history-tabs');
-    tabWrap.appendChild(wordTabBar);
-    panels.forEach(wp => tabWrap.appendChild(wp.panel));
-    container.appendChild(tabWrap);
-
-    // Kick off the first tab's summary straight away (it's already visible)
-    loadSummary(0);
+    };
+    if (tabs) tabs.addEventListener('mfsd-pt-change', (e) => { if (e.detail === 'parent') load(); });
+    else load();
   }
 
   // ==================== MAIN FLOW ====================
@@ -211,7 +137,8 @@
     const loading = showLoading('Loading...');
     try {
       if (isParentView) {
-        // Parent-portal view: fetch the student's history read-only.
+        initParentTab();
+        // Parent-portal view ("{Child}'s view" tab): the student's words, read-only.
         const data = await apiCall(`student-history?student_id=${cfg.studentId}&limit=20`);
         hideLoading(loading);
         if (data.history && data.history.length > 0) {
@@ -249,7 +176,7 @@
     const wrap = el('div', 'wa-wrap');
     const card = el('div', 'wa-card');
     card.appendChild(el('h2', 'wa-title', 'Word Association'));
-    card.appendChild(el('p', 'wa-empty', 'No completed word associations yet for this student.'));
+    card.appendChild(el('p', 'wa-empty', childName() + " hasn't done Word Association yet."));
     wrap.appendChild(card);
     root.replaceChildren(wrap);
   }
@@ -371,7 +298,7 @@
       input.type       = 'text';
       input.id         = `wa-input-${i}`;
       input.placeholder = 'Type your association...';
-      input.maxLength  = 200;
+      input.maxLength  = cfg.maxLength || 60; // 4.0.0: the server keeps 60 characters
 
       if (i < 3) {
         input.addEventListener('keydown', e => {
@@ -488,7 +415,7 @@
     }
 
     const wordReminder = el('div', 'wa-word-reminder');
-    wordReminder.innerHTML = `Your word was: <strong>${currentWord.word}</strong>`;
+    wordReminder.innerHTML = `Your word was: <strong>${escHtml(currentWord.word)}</strong>`;
     card.appendChild(wordReminder);
 
     const assocDisplay = el('div', 'wa-associations-display');
@@ -578,31 +505,7 @@
     }
     card.appendChild(navDiv);
 
-    if (isParentView && associationId) {
-      const studentPanel = el('div', 'wa-outer-panel');
-      studentPanel.style.display = 'block';
-      studentPanel.appendChild(card);
-      const parentPanel = el('div', 'wa-outer-panel');
-      parentPanel.style.display = 'none';
-      let parentLoaded = false;
-
-      const tabBar = renderTabBar(['Student View', 'For Parents'], 0, (idx) => {
-        studentPanel.style.display = idx === 0 ? 'block' : 'none';
-        parentPanel.style.display  = idx === 1 ? 'block' : 'none';
-        if (idx === 1 && !parentLoaded) {
-          parentLoaded = true;
-          renderParentTab(associationId, parentPanel);
-        }
-      });
-
-      const tabWrap = el('div', 'wa-tab-wrap');
-      tabWrap.appendChild(tabBar);
-      tabWrap.appendChild(studentPanel);
-      tabWrap.appendChild(parentPanel);
-      wrap.appendChild(tabWrap);
-    } else {
-      wrap.appendChild(card);
-    }
+    wrap.appendChild(card);
 
     // Chatbot is shown only on the history screen, not on individual word results
     root.replaceChildren(wrap);
@@ -625,11 +528,11 @@
     const wrap = el('div', 'wa-wrap');
     const card = el('div', 'wa-card');
 
-    card.appendChild(el('h2', 'wa-title', parentView ? 'Word Association Results' : 'Your Association History'));
+    card.appendChild(el('h2', 'wa-title', parentView ? childName() + "'s words" : 'Your Association History'));
 
     if (history.length === 0) {
       card.appendChild(el('p', 'wa-empty', parentView
-        ? 'No completed word associations yet for this student.'
+        ? childName() + " hasn't done Word Association yet."
         : "You haven't completed any word associations yet. Start your first one!"));
       if (!parentView) {
         const startBtn = el('button', 'wa-btn', 'Start Now');
@@ -649,9 +552,9 @@
 
         const associations = el('div', 'wa-history-associations');
         associations.innerHTML = `
-          <div class="wa-history-assoc">1. ${item.association_1}</div>
-          <div class="wa-history-assoc">2. ${item.association_2}</div>
-          <div class="wa-history-assoc">3. ${item.association_3}</div>`;
+          <div class="wa-history-assoc">1. ${escHtml(item.association_1)}</div>
+          <div class="wa-history-assoc">2. ${escHtml(item.association_2)}</div>
+          <div class="wa-history-assoc">3. ${escHtml(item.association_3)}</div>`;
         panel.appendChild(associations);
 
         const summary      = el('div', 'wa-history-summary');
@@ -691,33 +594,9 @@
       card.appendChild(backBtn);
     }
 
-    if (isParentView) {
-      const studentPanel = el('div', 'wa-outer-panel');
-      studentPanel.style.display = 'block';
-      studentPanel.appendChild(card);
-      const parentPanel = el('div', 'wa-outer-panel');
-      parentPanel.style.display = 'none';
-      let parentLoaded = false;
-
-      const tabBar = renderTabBar(['Student View', 'For Parents'], 0, (idx) => {
-        studentPanel.style.display = idx === 0 ? 'block' : 'none';
-        parentPanel.style.display  = idx === 1 ? 'block' : 'none';
-        if (idx === 1 && !parentLoaded) {
-          parentLoaded = true;
-          renderParentHistoryTab(history, parentPanel);
-        }
-      });
-
-      const tabWrap = el('div', 'wa-tab-wrap');
-      tabWrap.appendChild(tabBar);
-      tabWrap.appendChild(studentPanel);
-      tabWrap.appendChild(parentPanel);
-      wrap.appendChild(tabWrap);
-    } else {
-      wrap.appendChild(card);
-    }
-
-    appendChatbot(wrap);
+    // 4.0.0 (#16): the parent's tabs come from the page (MFSD_Parent_Tabs); the parent chat is in the Parent view tab.
+    wrap.appendChild(card);
+    if (!parentView) appendChatbot(wrap);
     root.replaceChildren(wrap);
   }
 

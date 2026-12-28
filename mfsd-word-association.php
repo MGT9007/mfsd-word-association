@@ -2,15 +2,28 @@
 /**
  * Plugin Name: MFSD Word Association
  * Description: Rapid word association game with AI-powered insights
- * Version: 3.7.0
+ * Version: 4.0.0
  * Author: MisterT9007
+ * Requires Plugins: mfsd-content
  */
 
 if (!defined('ABSPATH')) exit;
 
+require_once __DIR__ . '/includes/mfsd-shared-helpers.php';    // 4.0.0: copied unchanged from the Week 2 plugins
+require_once __DIR__ . '/includes/class-mfsd-parent-tabs.php'; // 4.0.0: two-tab parent view (#16)
+require_once __DIR__ . '/includes/class-wa-content.php';       // 4.0.0: safeguarding, parent summary, Context section (pure)
+
 final class MFSD_Word_Association {
-    const VERSION = '3.7.0';
+    const VERSION = '4.0.0';
     const NONCE_ACTION = 'mfsd_word_assoc_nonce';
+    const TASK_SLUG    = 'word_association';
+
+    const MAP_SUMMARY     = 'mfsd_stevegpt_map_word_association_summary'; // slot registered by SteveGPT core
+    const MAP_CHAT        = 'mfsd_stevegpt_map_wa_student_chat';
+    const MAP_PARENT      = 'mfsd_stevegpt_map_wa_parent_summary';
+    const MAP_PARENT_CHAT = 'mfsd_stevegpt_map_wa_parent_chat';
+
+    const UNAVAILABLE_MSG = "Steve's having a quick break. Your answers are saved, so try again in a few minutes.";
     
     const TBL_CARDS = 'mfsd_flashcards_cards';
     const TBL_ASSOCIATIONS = 'mfsd_word_associations';
@@ -26,6 +39,66 @@ final class MFSD_Word_Association {
         add_shortcode('mfsd_word_association', array($this, 'shortcode'));
         add_action('rest_api_init', array($this, 'register_routes'));
         add_action('admin_menu', array($this, 'admin_menu'));
+
+        // 4.0.0 (#16): safeguarding, parent summary cache, Content service, one-off upgrade
+        add_action( 'mfsd_concern_flag_raised', array( $this, 'on_flag_raised' ), 10, 3 );
+        add_filter( 'mfsd_safeguarding_sources', function ( $s ) { $s[ self::TASK_SLUG ] = 'Word Association'; return $s; } );
+        add_action( 'plugins_loaded', function () {
+            if ( function_exists( 'mfsd_content_register' ) ) {
+                mfsd_content_register( 'word_association', array( 'task' => self::TASK_SLUG, 'audience' => 'both', 'get' => array( $this, 'content_section' ) ) );
+            }
+        } );
+        add_action( 'plugins_loaded', array( $this, 'check_version' ), 20 ); // after the parent_ai_summary column migration
+    }
+
+    /**
+     * 4.0.0: the per-word parent summaries are replaced by one whole-task summary (Mark, 7 Dec 2026),
+     * so the old ones are cleared once.
+     */
+    public function check_version() {
+        if ( get_option( 'mfsd_wa_version' ) === self::VERSION ) return;
+        global $wpdb;
+        $table = $wpdb->prefix . self::TBL_ASSOCIATIONS;
+        if ( $wpdb->get_var( $wpdb->prepare( 'SHOW TABLES LIKE %s', $table ) ) === $table ) {
+            $wpdb->query( "UPDATE `{$table}` SET parent_ai_summary = NULL" );
+        }
+        update_option( 'mfsd_wa_version', self::VERSION );
+    }
+
+    /** A new flag on this task means Steve's cached parent summary must be rewritten. */
+    public function on_flag_raised( $flag_id, $user_id, $source_task ) {
+        if ( $source_task !== self::TASK_SLUG ) return;
+        global $wpdb;
+        MFSD_Parent_Tabs::clear_parent_summary( $wpdb->prefix . self::TBL_ASSOCIATIONS, (int) $user_id );
+    }
+
+    /* ── Safeguarding helpers (mfsd-safeguarding) ─────────────────────────── */
+
+    private function all_flags( int $student_id ): array {
+        return function_exists( 'mfsd_get_concern_flags' ) ? (array) mfsd_get_concern_flags( $student_id, self::TASK_SLUG, false, true ) : array();
+    }
+
+    /** Flags a parent may see: not closed, unreleased moderation left out. */
+    private function parent_flags( int $student_id ): array {
+        return function_exists( 'mfsd_get_open_concern_flags' ) ? (array) mfsd_get_open_concern_flags( $student_id, self::TASK_SLUG ) : array();
+    }
+
+    private function sg_ctx( string $kind, int $child_id, array $extra = array() ): array {
+        return array_merge( array( 'kind' => $kind, 'source_task' => self::TASK_SLUG, 'user_id' => $child_id ), $extra );
+    }
+
+    /** The child's rows, newest first (arrays). */
+    private function rows( int $student_id, int $limit = 50 ): array {
+        global $wpdb;
+        $table = $wpdb->prefix . self::TBL_ASSOCIATIONS;
+        return (array) $wpdb->get_results( $wpdb->prepare(
+            "SELECT * FROM $table WHERE user_id = %d ORDER BY created_at DESC, id DESC LIMIT %d", $student_id, $limit
+        ), ARRAY_A );
+    }
+
+    /** 4.0.0 (24i): this task's results for mfsd-content; flagged answers are never carried. */
+    public function content_section( int $student_id ): ?array {
+        return MFSD_WA_Content::section( $this->rows( $student_id, 20 ), MFSD_WA_Content::flagged_refs( $this->all_flags( $student_id ) ) );
     }
     
     public function install() {
@@ -167,70 +240,61 @@ final class MFSD_Word_Association {
             'category' => '',
             'timer' => 20
         ), $atts);
-        
+
         if (!is_user_logged_in()) {
             return '<p class="wa-error">Please log in to play word association.</p>';
+        }
+        // 4.0.0 (#16): safeguarding is required. Without it the child's words can't be checked, so the task is closed.
+        if ( ! function_exists( 'mfsd_safeguarding_check' ) ) {
+            return '<p style="text-align:center;padding:40px;color:#555;">' . esc_html( self::UNAVAILABLE_MSG ) . '</p>';
+        }
+        // 4.0.0 (#16): parents get the two-tab view; they skip the ordering gate.
+        if ( MFSD_Parent_Tabs::is_parent_view() ) {
+            return $this->parent_view();
         }
 
         $user_id = get_current_user_id();
 
-        // Detect parent-portal view — same pattern as Solution Lens.
-        $requested_student = isset( $_GET['student_id'] ) ? (int) $_GET['student_id'] : 0;
-        $role              = get_user_meta( $user_id, 'mfsd_role', true ) ?: '';
-        $is_parent_view    = $role === 'parent'
-            || ( $requested_student > 0 && $requested_student !== $user_id );
-        if ( $is_parent_view ) {
-            $role = 'parent'; // normalise for JS config
-        }
-
-        // ── Resolve role-appropriate chatbot ───────────────────────────────
-        $chatbot_option = $is_parent_view
-            ? 'mfsd_stevegpt_map_wa_parent_chat'
-            : 'mfsd_stevegpt_map_wa_student_chat';
-        $chatbot_id   = get_option( $chatbot_option, '' );
-        $chatbot_html = '';
-
-        if ( $chatbot_id && shortcode_exists( 'stevegpt_chatbot' ) ) {
-            $chatbot_html = do_shortcode( '[stevegpt_chatbot id="' . esc_attr( $chatbot_id ) . '"]' );
-        }
-        // ── End chatbot resolution ─────────────────────────────────────────
-
-        // ── Ordering gate (students only — skip for parent-portal views) ───
-        if ( ! $is_parent_view && function_exists( 'mfsd_get_task_status' ) && get_option( 'mfsd_wa_course_management', 1 ) ) {
-            $status = mfsd_get_task_status( $user_id, 'word_association' );
+        // ── Ordering gate ──────────────────────────────────────────────────
+        if ( function_exists( 'mfsd_get_task_status' ) && get_option( 'mfsd_wa_course_management', 1 ) ) {
+            $status = mfsd_get_task_status( $user_id, self::TASK_SLUG );
 
             if ( $status === 'locked' ) {
                 if ( function_exists( 'mfsd_ordering_locked_message' ) ) {
-                    return mfsd_ordering_locked_message( 'word_association' );
+                    return mfsd_ordering_locked_message( self::TASK_SLUG );
                 }
                 return '<p style="text-align:center;padding:40px;color:#555;">This activity is not available yet. Please complete the previous activity first.</p>';
             }
 
             if ( $status === 'available' ) {
-                mfsd_set_task_status( $user_id, 'word_association', 'in_progress' );
+                mfsd_set_task_status( $user_id, self::TASK_SLUG, 'in_progress' );
             }
         }
         // ── End ordering gate ──────────────────────────────────────────────
 
-        wp_enqueue_style('mfsd-word-assoc-css');
-        if ( $is_parent_view ) {
-            wp_enqueue_style('mfsd-word-assoc-parent-css');
+        // Student chat: 4.0.0 gives it the child's own words as context.
+        $chatbot_id   = get_option( self::MAP_CHAT, '' );
+        $chatbot_html = '';
+        if ( $chatbot_id && shortcode_exists( 'stevegpt_chatbot' ) ) {
+            $context      = MFSD_WA_Content::child_chat_context( $this->first_name( $user_id ), $this->rows( $user_id, 10 ), $this->all_flags( $user_id ) );
+            $chatbot_html = do_shortcode( '[stevegpt_chatbot id="' . esc_attr( $chatbot_id ) . '"'
+                . ( $context !== '' ? ' context="' . esc_attr( $context ) . '"' : '' ) . ']' );
         }
-        wp_enqueue_script('mfsd-word-assoc-js');
 
-        $rest_url = rest_url('mfsd-word-assoc/v1/');
-        $nonce    = wp_create_nonce('wp_rest');
+        wp_enqueue_style('mfsd-word-assoc-css');
+        wp_enqueue_script('mfsd-word-assoc-js');
 
         wp_localize_script('mfsd-word-assoc-js', 'MFSD_WA_CFG', array(
             'userId'      => $user_id,
-            'role'        => $role,
-            'studentId'   => $is_parent_view ? $requested_student : 0,
-            'restUrl'     => $rest_url,
-            'nonce'       => $nonce,
+            'role'        => '',
+            'studentId'   => 0,
+            'restUrl'     => rest_url('mfsd-word-assoc/v1/'),
+            'nonce'       => wp_create_nonce('wp_rest'),
             'category'    => $atts['category'],
             'timer'       => intval($atts['timer']),
             'mode'        => get_option('mfsd_wa_mode', 1),
             'wordCount'   => get_option('mfsd_wa_word_count', 1),
+            'maxLength'   => MFSD_WA_Content::MAX_LEN,
             'badgesUrl'   => 'https://mfsd.me/badges/',
             'portalUrl'   => 'https://mfsd.me/about/parent-portal-home/?course_id=1&student_id=' . $user_id,
             'hasChatbot'  => ! empty( $chatbot_html ),
@@ -243,7 +307,104 @@ final class MFSD_Word_Association {
         $output .= '<div id="mfsd-word-assoc-root"></div>';
         return $output;
     }
-    
+
+    /**
+     * 4.0.0 (#16): "{Child}'s view" (their words, read-only, withheld answers hidden) and Steve's
+     * "Parent view" (one summary over every word, then the parent chat).
+     */
+    private function parent_view(): string {
+        $viewer_id  = get_current_user_id();
+        $student_id = MFSD_Parent_Tabs::requested_student_id();
+        if ( ! $student_id || $student_id === $viewer_id ) {
+            return '<p style="text-align:center;padding:40px;color:#555;">Open this task from your child\'s Course Progress page to see their results.</p>';
+        }
+        if ( is_wp_error( MFSD_Parent_Tabs::assert_linked( $viewer_id, $student_id ) ) ) {
+            return '<p style="text-align:center;padding:40px;color:#555;">You don\'t have access to this student\'s results.</p>';
+        }
+
+        $child_name = MFSD_Parent_Tabs::child_first_name( $student_id );
+        wp_enqueue_style( 'mfsd-word-assoc-css' );
+        wp_enqueue_style( 'mfsd-word-assoc-parent-css' );
+        wp_enqueue_script( 'mfsd-word-assoc-js' );
+        wp_localize_script( 'mfsd-word-assoc-js', 'MFSD_WA_CFG', array(
+            'userId'     => $viewer_id,
+            'role'       => 'parent',
+            'studentId'  => $student_id,
+            'childName'  => $child_name,
+            'restUrl'    => rest_url( 'mfsd-word-assoc/v1/' ),
+            'nonce'      => wp_create_nonce( 'wp_rest' ),
+            'hasChatbot' => false,
+        ) );
+
+        $parent_html = $this->parent_panel_html( $student_id, $viewer_id, false );
+        $chat_id     = get_option( self::MAP_PARENT_CHAT, '' );
+        $rows        = $this->rows( $student_id, 10 );
+        if ( $rows && $chat_id && shortcode_exists( 'stevegpt_chatbot' ) ) {
+            $withheld     = MFSD_WA_Content::withheld_refs( $this->all_flags( $student_id ) );
+            $context      = MFSD_WA_Content::chat_context( $child_name, $rows, $withheld, true );
+            $parent_html .= '<div class="mfsd-wa-parent-chat">' . do_shortcode( '[stevegpt_chatbot id="' . esc_attr( $chat_id ) . '"'
+                . ( $context !== '' ? ' context="' . esc_attr( $context ) . '"' : '' ) . ']' ) . '</div>';
+        }
+
+        return MFSD_Parent_Tabs::render_tabs(
+            '<div id="mfsd-word-assoc-root"></div>',
+            $parent_html,
+            ! empty( $this->parent_flags( $student_id ) ),
+            $child_name
+        );
+    }
+
+    /** First name from the Content service (24i). */
+    private function first_name( int $user_id ): string {
+        $n = function_exists( 'mfsd_content_first_name' ) ? trim( mfsd_content_first_name( $user_id ) ) : '';
+        return $n !== '' ? $n : MFSD_Parent_Tabs::child_first_name( $user_id );
+    }
+
+    /**
+     * Parent tab HTML. With $allow_generate false (page render) only a cached summary is used; otherwise a
+     * placeholder lets the JS fetch /parent-summary, which may call SteveGPT.
+     */
+    private function parent_panel_html( int $student_id, int $viewer_id, bool $allow_generate ): string {
+        global $wpdb;
+        $table    = $wpdb->prefix . self::TBL_ASSOCIATIONS;
+        $child    = MFSD_Parent_Tabs::child_first_name( $student_id );
+        $flags    = $this->parent_flags( $student_id );
+        $fallback = MFSD_Parent_Tabs::concern_fallback_html( $flags, $child );
+        $lead     = $flags ? MFSD_Parent_Tabs::CONCERN_TITLE : '';
+        $rows     = $this->rows( $student_id );
+
+        if ( ! $rows ) {
+            return '<div class="mfsd-pt__parent">' . $fallback . '<p>' . esc_html( $child )
+                 . ' hasn\'t done Word Association yet. Steve\'s parent summary will appear here once they have.</p></div>';
+        }
+
+        $cached = trim( (string) $wpdb->get_var( $wpdb->prepare(
+            "SELECT parent_ai_summary FROM $table WHERE user_id = %d AND parent_ai_summary IS NOT NULL AND parent_ai_summary <> '' LIMIT 1", $student_id
+        ) ) );
+        if ( $cached === '' && ! $allow_generate ) {
+            return '<div class="mfsd-pt__loading" id="mfsd-wa-parent-root">Steve is preparing your parent summary…</div>';
+        }
+
+        $text = $cached !== '' ? $cached : MFSD_Parent_Tabs::get_or_generate_parent_summary( $table, $student_id, function () use ( $rows, $student_id, $viewer_id, $flags, $child ) {
+            $bot = mfsd_steve_chatbot( self::MAP_PARENT );
+            if ( ! $bot ) return '';
+            $age    = function_exists( 'mfsd_content_age' ) ? mfsd_content_age( $student_id ) : null;
+            $prompt = MFSD_WA_Content::parent_prompt( $child, $age, $rows, MFSD_WA_Content::withheld_refs( $this->all_flags( $student_id ) ), ! empty( $flags ) );
+            $raw    = mfsd_steve_query( $bot, $prompt, $viewer_id, 'parent summary', $this->sg_ctx( 'parent_summary', $student_id, array( 'flags' => $flags ) ) );
+            if ( $raw === '' ) return '';
+            $note = MFSD_Parent_Tabs::extract_parent_note( $raw );
+            if ( $note !== '' && function_exists( 'mfsd_concern_save_parent_note' ) ) mfsd_concern_save_parent_note( $student_id, self::TASK_SLUG, $note );
+            // Keep [SECTION:] headings; drop any other stray markers.
+            return trim( preg_replace( '/\[\s*(?!SECTION\b)[A-Z_]{2,}\s*:[^\]]*\]/i', '', $raw ) );
+        } );
+
+        if ( $text === '' ) {
+            return '<div class="mfsd-pt__parent">' . $fallback
+                 . '<p>Steve\'s parent summary isn\'t available right now. Please try again in a few minutes.</p></div>';
+        }
+        return MFSD_Parent_Tabs::build_parent_html( $text, $lead, $fallback );
+    }
+
     public function register_routes() {
         $ns = 'mfsd-word-assoc/v1';
         
@@ -353,20 +514,21 @@ final class MFSD_Word_Association {
     public function api_save_associations($req) {
         global $wpdb;
         $table = $wpdb->prefix . self::TBL_ASSOCIATIONS;
-        
+
+        // 4.0.0 (#16): the child's words can't be accepted without the safeguarding check (Safeguarding spec §3.1).
+        if ( ! function_exists( 'mfsd_safeguarding_check' ) ) {
+            return new WP_Error( 'safeguarding_unavailable', self::UNAVAILABLE_MSG, array( 'status' => 503 ) );
+        }
+
         $user_id = get_current_user_id();
         $card_id = intval($req->get_param('card_id'));
         $word = sanitize_text_field($req->get_param('word'));
-        $assoc1 = sanitize_textarea_field($req->get_param('association_1'));
-        $assoc2 = sanitize_textarea_field($req->get_param('association_2'));
-        $assoc3 = sanitize_textarea_field($req->get_param('association_3'));
+        $assoc1 = MFSD_WA_Content::trim_answer( sanitize_textarea_field( (string) $req->get_param('association_1') ) );
+        $assoc2 = MFSD_WA_Content::trim_answer( sanitize_textarea_field( (string) $req->get_param('association_2') ) );
+        $assoc3 = MFSD_WA_Content::trim_answer( sanitize_textarea_field( (string) $req->get_param('association_3') ) );
         $time_taken = intval($req->get_param('time_taken'));
-       
-        
-        // Generate AI summary
-        $ai_summary = $this->generate_ai_summary($word, $assoc1, $assoc2, $assoc3, $user_id, $time_taken);
-        
-        // Save to database
+
+        // Save first, so each answer's safeguarding ref can name its row ('wa:<row>:<n>').
         $wpdb->insert($table, array(
             'user_id' => $user_id,
             'card_id' => $card_id,
@@ -375,23 +537,38 @@ final class MFSD_Word_Association {
             'association_2' => $assoc2,
             'association_3' => $assoc3,
             'time_taken' => $time_taken,
-            'ai_summary' => $ai_summary,
             'created_at' => current_time('mysql')
         ));
-        
+        $row_id = (int) $wpdb->insert_id;
+
+        // Keyword check on every answer, before any AI call. mfsd_safeguarding_check() raises the flag itself.
+        $severities = array();
+        foreach ( array( 1 => $assoc1, 2 => $assoc2, 3 => $assoc3 ) as $n => $answer ) {
+            if ( $answer === '' || $answer === '(no response)' ) continue;
+            $hit = mfsd_safeguarding_check( $user_id, self::TASK_SLUG, $word, $answer, array(
+                'field'      => 'association',
+                'source_ref' => MFSD_WA_Content::ref( $row_id, $n ),
+            ) );
+            if ( $hit ) $severities[] = (string) ( $hit['severity'] ?? '' );
+        }
+
+        // Generate AI summary (Prompt Layer §7: ITEM)
+        $ai_summary = $this->generate_ai_summary( $word, $assoc1, $assoc2, $assoc3, $user_id, $time_taken, MFSD_WA_Content::max_severity( $severities ) );
+        if ( $row_id ) $wpdb->update( $table, array( 'ai_summary' => $ai_summary ), array( 'id' => $row_id ) );
+
+        // A new word means Steve's whole-task parent summary must be rewritten.
+        MFSD_Parent_Tabs::clear_parent_summary( $table, $user_id );
+
         // Get mode settings and progress
         $mode = get_option('mfsd_wa_mode', 1);
         $selected_words = get_option('mfsd_wa_selected_words', array());
-        
-        // DEBUG
-        error_log('SAVE API DEBUG - mode: ' . $mode . ', selected_words: ' . json_encode($selected_words) . ', count: ' . count($selected_words));
-        
+
         // Calculate completed count
         $completed_ids = $wpdb->get_col($wpdb->prepare(
             "SELECT DISTINCT card_id FROM $table WHERE user_id = %d",
             $user_id
         ));
-        
+
         // ── Notify ordering system ─────────────────────────────────────────
         if ( function_exists( 'mfsd_set_task_status' ) && get_option( 'mfsd_wa_course_management', 1 ) ) {
             $is_complete = false;
@@ -403,10 +580,10 @@ final class MFSD_Word_Association {
                 $is_complete = true;
             }
             if ( $is_complete ) {
-                mfsd_set_task_status( $user_id, 'word_association', 'completed' );
+                mfsd_set_task_status( $user_id, self::TASK_SLUG, 'completed' );
             } else {
                 // Ensure in_progress is set if not already
-                mfsd_set_task_status( $user_id, 'word_association', 'in_progress' );
+                mfsd_set_task_status( $user_id, self::TASK_SLUG, 'in_progress' );
             }
         }
         // ── End ordering notification ──────────────────────────────────────
@@ -414,17 +591,21 @@ final class MFSD_Word_Association {
         return rest_ensure_response(array(
             'success'        => true,
             'summary'        => $ai_summary,
-            'association_id' => $wpdb->insert_id,
+            'association_id' => $row_id,
+            'association_1'  => $assoc1,
+            'association_2'  => $assoc2,
+            'association_3'  => $assoc3,
             'mode'           => $mode,
             'total_words'    => $mode == 2 ? count($selected_words) : null,
             'completed'      => $mode == 2 ? count($completed_ids) : null
         ));
     }
-    
-    private function generate_ai_summary($word, $assoc1, $assoc2, $assoc3, $user_id, $time_taken = 0) {
+
+    private function generate_ai_summary($word, $assoc1, $assoc2, $assoc3, $user_id, $time_taken = 0, $severity = '') {
+        $fallback = "I'm having trouble generating insights right now. Your associations have been saved!";
+        $chatbot_id = get_option( self::MAP_SUMMARY, '' ) ?: get_option( 'mfsd_wa_chatbot_id', '' );
+        if ( ! $chatbot_id || ! class_exists( 'SteveGPT_Chatbot' ) ) return $fallback;
         try {
-            $chatbot_id = get_option('mfsd_stevegpt_map_word_association_summary',
-                              get_option('mfsd_wa_chatbot_id', ''));
             $chatbot = SteveGPT_Chatbot::get($chatbot_id);
             $prompt  = $chatbot->render_prompt([
                 'word'          => $word,
@@ -433,54 +614,57 @@ final class MFSD_Word_Association {
                 'association_3' => $assoc3,
                 'time_taken'    => $time_taken . ' seconds',
             ]);
-            $summary = $chatbot->query($prompt, $user_id);
-            return $this->format_ai_summary($summary, $word, $assoc1, $assoc2, $assoc3);
         } catch (Exception $e) {
             error_log('MFSD Word Association: AI summary error: ' . $e->getMessage());
-            return "I'm having trouble generating insights right now. Your associations have been saved!";
+            return $fallback;
         }
+        $summary = mfsd_steve_query( $chatbot, $prompt, (int) $user_id, 'summary',
+            $this->sg_ctx( 'item', (int) $user_id, $severity !== '' ? array( 'severity' => $severity ) : array() ) );
+        return $summary !== '' ? $this->format_ai_summary($summary, $word, $assoc1, $assoc2, $assoc3) : $fallback;
     }
-    
+
     private function format_ai_summary($summary, $word, $assoc1, $assoc2, $assoc3) {
-        // Clean up AI response to ensure proper formatting
-        
+        // Clean up AI response to ensure proper formatting.
+        // 4.0.0: the child's words go into the patterns quoted ($q*), and into replacements as they are.
+        $qw = preg_quote( (string) $word, '/' );
+        $q1 = preg_quote( (string) $assoc1, '/' );
+        $q2 = preg_quote( (string) $assoc2, '/' );
+        $q3 = preg_quote( (string) $assoc3, '/' );
+
         // Remove any ### headers if present
         $summary = preg_replace('/^###\s+.*$/m', '', $summary);
-        
+
         // Ensure bold markers use ** not just *
         $summary = preg_replace('/\*([^*]+)\*/', '**$1**', $summary);
-        
+
         // Try to identify sections and add line breaks
-        // Look for patterns like "Communication and excellent" or bold headers
         $patterns = [
-            "/(\*\*\"$word and [^\"]+\"\*\*:)/i",
-            "/(\*\*$word and [^:]+:\*\*)/i",
+            "/(\*\*\"$qw and [^\"]+\"\*\*:)/i",
+            "/(\*\*$qw and [^:]+:\*\*)/i",
             "/(When you associate)/i",
-            "/(Linking \"$word\")/i",
+            "/(Linking \"$qw\")/i",
             "/(Bringing all)/i",
             "/(In conclusion)/i"
         ];
-        
+
         foreach ($patterns as $pattern) {
             $summary = preg_replace($pattern, "\n\n$1", $summary);
         }
-        
+
         // Ensure association headers are bold if they're not already
+        $safe_word = str_replace( array( '\\', '$' ), array( '\\\\', '\\$' ), (string) $word );
         $summary = preg_replace(
-            "/\"$word and ($assoc1|$assoc2|$assoc3)\":/i",
-            "**\"$word and $1\":**",
+            "/\"$qw and ($q1|$q2|$q3)\":/i",
+            "**\"$safe_word and $1\":**",
             $summary
         );
-        
+
         // Clean up excessive line breaks (more than 2 in a row)
         $summary = preg_replace("/\n{3,}/", "\n\n", $summary);
-        
-        // Trim whitespace
-        $summary = trim($summary);
-        
-        return $summary;
+
+        return trim($summary);
     }
-    
+
     public function api_get_history($req) {
         global $wpdb;
         $table = $wpdb->prefix . self::TBL_ASSOCIATIONS;
@@ -523,24 +707,16 @@ final class MFSD_Word_Association {
             return new WP_Error('missing_param', 'Missing student_id', array('status' => 400));
         }
 
-        // Verify the requester is a linked parent for this student.
-        $is_linked = (bool) $wpdb->get_var($wpdb->prepare(
-            "SELECT COUNT(*) FROM {$wpdb->prefix}mfsd_parent_student_links
-             WHERE parent_user_id = %d AND student_user_id = %d AND link_status = 'active'",
-            $viewer_id, $student_id
-        ));
-
-        if (!$is_linked) {
-            return new WP_Error('forbidden', 'You are not linked to this student.', array('status' => 403));
-        }
+        // 4.0.0: shared linked-parent check
+        $linked = MFSD_Parent_Tabs::assert_linked( $viewer_id, $student_id );
+        if ( is_wp_error( $linked ) ) return $linked;
 
         $table = $wpdb->prefix . self::TBL_ASSOCIATIONS;
         $limit = min(absint($req->get_param('limit') ?: 20), 50);
 
-        $history = $wpdb->get_results($wpdb->prepare(
-            "SELECT * FROM $table WHERE user_id = %d ORDER BY created_at DESC LIMIT %d",
-            $student_id, $limit
-        ));
+        // 4.0.0 (#16): withheld answers (and Steve's reply to that word) never reach a parent.
+        $history = MFSD_WA_Content::mask_rows( $this->rows( $student_id, $limit ), MFSD_WA_Content::withheld_refs( $this->all_flags( $student_id ) ) );
+        foreach ( $history as $i => $row ) unset( $history[ $i ]['parent_ai_summary'] );
 
         $mode           = get_option('mfsd_wa_mode', 1);
         $selected_words = get_option('mfsd_wa_selected_words', array());
@@ -558,101 +734,22 @@ final class MFSD_Word_Association {
         ));
     }
 
+    /**
+     * 4.0.0 (#16): Steve's one parent summary for the whole task (Mark, 7 Dec 2026). The old
+     * association_id parameter is ignored.
+     */
     public function api_get_parent_summary( WP_REST_Request $request ) {
-        global $wpdb;
+        $viewer_id  = get_current_user_id();
+        $student_id = (int) $request->get_param('student_id');
 
-        $viewer_id     = get_current_user_id();
-        $association_id = (int) $request->get_param('association_id');
-        $student_id     = (int) $request->get_param('student_id');
+        $linked = MFSD_Parent_Tabs::assert_linked( $viewer_id, $student_id );
+        if ( is_wp_error( $linked ) ) return $linked;
 
-        if ( $association_id <= 0 || $student_id <= 0 ) {
-            return new WP_Error( 'missing_params', 'association_id and student_id are required.', array( 'status' => 400 ) );
-        }
-
-        // Verify the requesting user is a linked parent for this student.
-        // Use COUNT(*) — avoids dependency on any specific column name in the links table.
-        $is_linked = (bool) $wpdb->get_var( $wpdb->prepare(
-            "SELECT COUNT(*) FROM {$wpdb->prefix}mfsd_parent_student_links
-             WHERE parent_user_id = %d AND student_user_id = %d AND link_status = 'active'",
-            $viewer_id, $student_id
+        return rest_ensure_response( array(
+            'success'       => true,
+            'html'          => $this->parent_panel_html( $student_id, $viewer_id, true ),
+            'has_open_flag' => ! empty( $this->parent_flags( $student_id ) ),
         ) );
-
-        if ( ! $is_linked ) {
-            return new WP_Error( 'forbidden', 'You are not a linked parent for this student.', array( 'status' => 403 ) );
-        }
-
-        // Fetch the association row.
-        $assoc_table = $wpdb->prefix . 'mfsd_word_associations';
-        $row = $wpdb->get_row( $wpdb->prepare(
-            "SELECT * FROM {$assoc_table} WHERE id = %d AND user_id = %d",
-            $association_id, $student_id
-        ) );
-
-        if ( ! $row ) {
-            return new WP_Error( 'not_found', 'Association not found.', array( 'status' => 404 ) );
-        }
-
-        // Return cached summary if available.
-        // Use isset() to avoid PHP 8.2 deprecation notice if the column doesn't exist yet
-        // (migration may not have run), which would corrupt the JSON response body.
-        $cached = isset( $row->parent_ai_summary ) ? $row->parent_ai_summary : null;
-        if ( $cached !== null ) {
-            return rest_ensure_response( array(
-                'success' => true,
-                'summary' => $cached,
-                'cached'  => true,
-            ) );
-        }
-
-        // Generate summary via SteveGPT.
-        $chatbot_id = get_option( 'mfsd_stevegpt_map_wa_parent_summary', '' );
-        if ( ! $chatbot_id ) {
-            return rest_ensure_response( array(
-                'success' => true,
-                'summary' => 'A parent summary is not available for this result right now. Please try again later.',
-                'cached'  => false,
-            ) );
-        }
-
-        try {
-            $student      = get_userdata( $student_id );
-            $student_name = $student ? $student->display_name : 'the student';
-            $student_age  = (int) get_user_meta( $student_id, 'mfsd_age', true ) ?: '';
-
-            $chatbot = SteveGPT_Chatbot::get( $chatbot_id );
-            $prompt  = $chatbot->render_prompt( array(
-                'word'          => $row->word,
-                'association_1' => $row->association_1,
-                'association_2' => $row->association_2,
-                'association_3' => $row->association_3,
-                'time_taken'    => $row->time_taken . ' seconds',
-                'student_name'  => $student_name,
-                'student_age'   => $student_age ?: 'not recorded',
-            ) );
-            $summary = $chatbot->query( $prompt, $viewer_id );
-
-            // Cache in DB.
-            $wpdb->update(
-                $assoc_table,
-                array( 'parent_ai_summary' => $summary ),
-                array( 'id' => $association_id )
-            );
-
-            return rest_ensure_response( array(
-                'success' => true,
-                'summary' => $summary,
-                'cached'  => false,
-            ) );
-
-        } catch ( Exception $e ) {
-            error_log( 'MFSD WA parent summary error: ' . $e->getMessage() );
-            // Do NOT write to DB on error — allow retry.
-            return rest_ensure_response( array(
-                'success' => true,
-                'summary' => 'A parent summary is not available for this result right now. Please try again later.',
-                'cached'  => false,
-            ) );
-        }
     }
 
     public function admin_menu() {
@@ -1059,6 +1156,13 @@ add_action( 'plugins_loaded', function() {
 
 MFSD_Word_Association::instance();
 
+/* 4.0.0 (#16): Steve's prompts need the Content service. A warning only (no fallback code, as 24l). */
+add_action( 'admin_notices', function () {
+    if ( function_exists( 'mfsd_content_result' ) || ! current_user_can( 'activate_plugins' ) ) return;
+    echo '<div class="notice notice-error"><p><strong>Word Association needs MFSD Content 1.1.0 or later, active.</strong> '
+        . 'Until then Steve\'s prompts get no student name or age, and other tasks can\'t see Word Association results.</p></div>';
+} );
+
 // ─── STEVEGPT INTEGRATION SLOTS ──────────────────────────────────────────────
 // Register three new chatbot slots with SteveGPT. The existing summary slot
 // (mfsd_stevegpt_map_word_association_summary) is hardcoded in SteveGPT core —
@@ -1066,22 +1170,27 @@ MFSD_Word_Association::instance();
 
 add_filter( 'stevegpt_plugin_integration_slots', function( array $slots ): array {
     $slots[] = [
-        'plugin' => 'Word Association',
-        'role'   => 'Student chatbot',
-        'option' => 'mfsd_stevegpt_map_wa_student_chat',
-        'tokens' => [],
+        'plugin'    => 'Word Association',
+        'role'      => 'Student chatbot',
+        'option'    => MFSD_Word_Association::MAP_CHAT,
+        'tokens'    => [],
+        'task_slug' => MFSD_Word_Association::TASK_SLUG,
+    ];
+    $slots[] = [ // 4.0.0: one summary over every word; the prompt is built in PHP (no tokens)
+        'plugin'    => 'Word Association',
+        'role'      => 'Parent summary',
+        'option'    => MFSD_Word_Association::MAP_PARENT,
+        'tokens'    => [],
+        'task_slug' => MFSD_Word_Association::TASK_SLUG,
+        'audience'  => 'parent',
     ];
     $slots[] = [
-        'plugin' => 'Word Association',
-        'role'   => 'Parent summary',
-        'option' => 'mfsd_stevegpt_map_wa_parent_summary',
-        'tokens' => [ 'word', 'association_1', 'association_2', 'association_3', 'time_taken', 'student_name', 'student_age' ],
-    ];
-    $slots[] = [
-        'plugin' => 'Word Association',
-        'role'   => 'Parent chatbot',
-        'option' => 'mfsd_stevegpt_map_wa_parent_chat',
-        'tokens' => [],
+        'plugin'    => 'Word Association',
+        'role'      => 'Parent chatbot',
+        'option'    => MFSD_Word_Association::MAP_PARENT_CHAT,
+        'tokens'    => [],
+        'task_slug' => MFSD_Word_Association::TASK_SLUG,
+        'audience'  => 'parent',
     ];
     return $slots;
 } );

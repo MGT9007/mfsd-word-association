@@ -2,7 +2,7 @@
 /**
  * Plugin Name: MFSD Word Association
  * Description: Rapid word association game with AI-powered insights
- * Version: 4.0.0
+ * Version: 4.1.0
  * Author: MisterT9007
  * Requires Plugins: mfsd-content
  */
@@ -14,7 +14,7 @@ require_once __DIR__ . '/includes/class-mfsd-parent-tabs.php'; // 4.0.0: two-tab
 require_once __DIR__ . '/includes/class-wa-content.php';       // 4.0.0: safeguarding, parent summary, Context section (pure)
 
 final class MFSD_Word_Association {
-    const VERSION = '4.0.0';
+    const VERSION = '4.1.0';
     const NONCE_ACTION = 'mfsd_word_assoc_nonce';
     const TASK_SLUG    = 'word_association';
 
@@ -295,8 +295,8 @@ final class MFSD_Word_Association {
             'mode'        => get_option('mfsd_wa_mode', 1),
             'wordCount'   => get_option('mfsd_wa_word_count', 1),
             'maxLength'   => MFSD_WA_Content::MAX_LEN,
-            'badgesUrl'   => 'https://mfsd.me/badges/',
-            'portalUrl'   => 'https://mfsd.me/about/parent-portal-home/?course_id=1&student_id=' . $user_id,
+            'badgesUrl'   => home_url( '/badges/' ) /* #27: the academy's own address, not mfsd.me */,
+            'portalUrl'   => home_url( '/about/parent-portal-home/?course_id=1&student_id=' ) . $user_id,
             'hasChatbot'  => ! empty( $chatbot_html ),
         ));
 
